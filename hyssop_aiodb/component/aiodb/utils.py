@@ -11,7 +11,7 @@ Last Updated: December 17th 2022 13:46:49 pm
 '''
 
 from uuid import UUID
-from asyncio import sleep
+import asyncio
 from types import TracebackType
 from typing import Dict, List, Any, Tuple, Type, Union, Optional, AsyncGenerator
 import enum
@@ -339,7 +339,14 @@ class AioSqliteCursorProxy(AsyncCursorProxy):
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        await self.cursor.close()
+        try:
+            if exc_type is not None:
+                try:
+                    await self.rollback()
+                except Exception:
+                    self._connection_proxy.reconnect = True
+        finally:
+            await self.cursor.close()
 
     @property
     def cursor(self) -> aiosqlite.Cursor:
@@ -416,7 +423,14 @@ class AioMysqlCursorProxy(AsyncCursorProxy):
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        await self.cursor.close()
+        try:
+            if exc_type is not None:
+                try:
+                    await self.rollback()
+                except Exception:
+                    self._connection_proxy.reconnect = True
+        finally:
+            await self.cursor.close()
 
     @property
     def cursor(self) -> aiomysql.Cursor:
@@ -490,7 +504,10 @@ class AsyncConnectionProxy():
         self._async_rdb = async_rdb
         self.reconnect = False
         self.acquire_count = 0
-        self._lock = False
+        # Lazy-init: asyncio.Lock binds to the running loop on construction
+        # in Python <3.10, so building it in __init__ would tie the proxy
+        # to whichever loop happens to be active at construction time.
+        self._lock_obj: Optional[asyncio.Lock] = None
         self._disposed = False
 
         self.reconnect_seconds = timedelta(
@@ -498,8 +515,14 @@ class AsyncConnectionProxy():
         self.connect_timeout = kwargs.get('connect_timeout', 10)
 
     @property
+    def _lock(self) -> asyncio.Lock:
+        if self._lock_obj is None:
+            self._lock_obj = asyncio.Lock()
+        return self._lock_obj
+
+    @property
     def locked(self) -> bool:
-        return self._lock
+        return self._lock_obj is not None and self._lock_obj.locked()
 
     async def __aenter__(self):
         await self.acquire()
@@ -527,35 +550,37 @@ class AsyncConnectionProxy():
             raise Exception('Connection disposed')
 
         self.acquire_count += 1
-        if hasattr(self, 'reconnect_dt') and self.reconnect_dt < datetime.utcnow():
-            self.reconnect = True
 
-        if self.reconnect:
-            try:
-                await self._close()
-            except Exception as e:
-                self.release()
-                raise e from e
-
+        # try/finally (NOT try/except Exception) — asyncio.CancelledError is a
+        # BaseException on Python 3.8+, so a cancelled caller would otherwise
+        # leak acquire_count + lock and the pool would fill with zombies.
+        success = False
         try:
+            if hasattr(self, 'reconnect_dt') and self.reconnect_dt < datetime.utcnow():
+                self.reconnect = True
+
+            if self.reconnect:
+                await self._close()
+
             await self._connect()
             self.reconnect_dt = datetime.utcnow() + self.reconnect_seconds
             self.reconnect = False
-        except Exception as e:
-            self.release()
-            raise e from e
+            success = True
+        finally:
+            if not success:
+                self.acquire_count -= 1
+                self.unlock()
 
     def release(self):
         self.acquire_count -= 1
         self.unlock()
 
     async def lock(self) -> None:
-        while self._lock:
-            await sleep(0)
-        self._lock = True
+        await self._lock.acquire()
 
     def unlock(self) -> None:
-        self._lock = False
+        if self._lock_obj is not None and self._lock_obj.locked():
+            self._lock_obj.release()
 
     async def get_cursor_proxy(self) -> AsyncCursorProxy:
         raise NotImplementedError()
@@ -588,12 +613,49 @@ class AioMysqlConnectionProxy(AsyncConnectionProxy):
         return AioMysqlCursorProxy(self)
 
     async def _connect(self) -> bool:
+        # Single timeout boundary covering both ping verification and
+        # (re)connect. Without this, ping or aiomysql.connect can hang
+        # indefinitely on silent-drop sockets / TLS-handshake stalls and
+        # the caller observes "acquiring a new connection times out".
+        try:
+            await asyncio.wait_for(self._do_connect(), timeout=self.connect_timeout)
+        except BaseException:
+            # wait_for cancels the inner task on timeout; aiomysql does not
+            # guarantee deterministic fd cleanup mid-handshake. Force-close
+            # any half-built conn so timed-out / cancelled attempts don't
+            # leak file descriptors.
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+            raise
+        return True
+
+    async def _do_connect(self) -> None:
         if self.connection is None or self.connection.closed:
             self._conn = await aiomysql.connect(
-                self.host, self.user, self.password, self.db_name, self.port, connect_timeout=self.connect_timeout)
-        else:
-            await self.connection.ping()
-        return True
+                self.host, self.user, self.password, self.db_name, self.port,
+                connect_timeout=self.connect_timeout)
+            return
+
+        # reconnect=False: route every ping failure (timeout, OperationalError,
+        # InterfaceError, ...) through our own reconnect path instead of
+        # aiomysql's internal silent reconnect, so the failure mode is uniform.
+        try:
+            await self.connection.ping(reconnect=False)
+        except Exception:
+            try:
+                self.connection.close()
+            except Exception:
+                pass
+            self._conn = None
+            # Reconnect failures propagate; acquire()'s finally unwinds the
+            # lock + acquire_count.
+            self._conn = await aiomysql.connect(
+                self.host, self.user, self.password, self.db_name, self.port,
+                connect_timeout=self.connect_timeout)
 
     async def _close(self) -> bool:
         if self.connection is not None and not self.connection.closed:
@@ -669,9 +731,8 @@ class AioMySQLDatabase(AsyncSQLAlchemyRDB):
         self.pool = []
 
     def get_connection_proxy(self) -> AioMysqlConnectionProxy:
-        conn_proxy = None
         for conn in self.pool:
-            if conn.acquire_count == 0:
+            if conn.acquire_count == 0 and not conn.locked:
                 return conn
 
         if len(self.pool) < self.max_connections:
@@ -679,14 +740,19 @@ class AioMySQLDatabase(AsyncSQLAlchemyRDB):
                 self, self.host, self.port, self.user, self.password, self.db_name, **self.kwargs)
             self.pool.append(conn_proxy)
             return conn_proxy
-        else:
-            for conn in self.pool:
-                if conn_proxy is None:
-                    conn_proxy = self.pool[0]
-                elif conn_proxy.acquire_count > conn.acquire_count:
-                    conn_proxy = conn
 
-            return conn_proxy
+        conn_proxy = None
+        for conn in self.pool:
+            if conn_proxy is None:
+                conn_proxy = conn
+                continue
+
+            current_load = conn.acquire_count + int(conn.locked)
+            selected_load = conn_proxy.acquire_count + int(conn_proxy.locked)
+            if current_load < selected_load:
+                conn_proxy = conn
+
+        return conn_proxy
 
     async def dispose(self):
         for conn in self.pool:

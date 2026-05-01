@@ -39,7 +39,8 @@ setuptools.setup(
     long_description_content_type="text/markdown",
     url="https://github.com/hsky77/hyssop",
     packages=setuptools.find_packages(
-        include=('hyssop_aiodb', 'hyssop_aiodb.*')),
+        include=('hyssop_aiodb', 'hyssop_aiodb.*'),
+        exclude=('hyssop_aiodb.unit_test', 'hyssop_aiodb.unit_test.*')),
     license="MIT License",
     classifiers=[
         "Programming Language :: Python :: 3",
